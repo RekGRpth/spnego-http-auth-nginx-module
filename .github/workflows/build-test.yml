@@ -1,6 +1,6 @@
 name: Build and test
 
-on: [push]
+on: [push, pull_request]
 
 permissions:
   contents: read
@@ -11,9 +11,11 @@ jobs:
 
     # nginx-dev doesn't exist on releases before 24.04
     strategy:
+      fail-fast: false
       matrix:
         os:
           - ubuntu-24.04
+          - ubuntu-26.04
 
     runs-on: ${{ matrix.os }}
 
@@ -48,7 +50,7 @@ jobs:
           cd /usr/share/nginx/src
           . ./conf_flags
           ./configure                                                         \
-            --with-cc-opt="-fPIC"                                             \
+            --with-cc-opt="-fPIC -pedantic"                                   \
             --with-ld-opt="-Wl,-z,relro"                                      \
             "${NGX_CONF_FLAGS[@]}"                                            \
             --add-dynamic-module="${{ github.workspace }}"                    \
@@ -61,6 +63,16 @@ jobs:
             -f "${{ github.workspace }}/build/Makefile"                       \
             -C "/usr/share/nginx/src"                                         \
             modules
+
+      - name: Check that the module links against libkrb5
+        run: |
+          # The module calls krb5_* functions directly, so it must link
+          # against libkrb5 itself rather than getting it indirectly via
+          # libgssapi_krb5; otherwise static (--add-module) builds fail
+          # with "DSO missing from command line" (issue #189).
+          so="${{ github.workspace }}/build/ngx_http_auth_spnego_module.so"
+          readelf -d "$so" | grep NEEDED
+          readelf -d "$so" | grep -q 'NEEDED.*\[libkrb5\.so'
 
       - name: List files in the repository and build dir
         run: |
