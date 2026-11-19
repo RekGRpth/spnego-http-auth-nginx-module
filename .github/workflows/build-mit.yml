@@ -1,4 +1,4 @@
-name: Build and test
+name: Build and test on MIT
 
 on: [push, pull_request]
 
@@ -7,7 +7,7 @@ permissions:
 
 jobs:
 
-  build-test:
+  build-mit:
 
     # nginx-dev doesn't exist on releases before 24.04
     strategy:
@@ -33,6 +33,7 @@ jobs:
         run: |
           sudo eatmydata apt-get install                                      \
             nginx nginx-dev build-essential libkrb5-dev curl                  \
+            libnginx-mod-http-headers-more-filter                             \
             slapd ldap-utils                                                  \
             krb5-admin-server krb5-kdc krb5-kdc-ldap                          \
             libsasl2-modules-gssapi-mit                                       \
@@ -50,7 +51,7 @@ jobs:
           cd /usr/share/nginx/src
           . ./conf_flags
           ./configure                                                         \
-            --with-cc-opt="-fPIC -pedantic"                                   \
+            --with-cc-opt="-fPIC -pedantic -Wshadow"                          \
             --with-ld-opt="-Wl,-z,relro"                                      \
             "${NGX_CONF_FLAGS[@]}"                                            \
             --add-dynamic-module="${{ github.workspace }}"                    \
