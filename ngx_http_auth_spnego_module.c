@@ -104,6 +104,7 @@ static ngx_int_t ngx_http_auth_spnego_handler(ngx_http_request_t *);
 static void *ngx_http_auth_spnego_create_loc_conf(ngx_conf_t *);
 static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *, void *, void *);
 static ngx_int_t ngx_http_auth_spnego_init(ngx_conf_t *);
+static u_char *ngx_http_auth_spnego_realm_from_str(ngx_str_t, size_t *);
 
 #if (NGX_PCRE)
 static char *ngx_conf_set_regex_array_slot(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -468,7 +469,7 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
     ngx_conf_merge_off_value(conf->force_realm, prev->force_realm, 0);
     ngx_conf_merge_off_value(conf->allow_basic, prev->allow_basic, 1);
 
-    if (!conf->realm.len) {
+    if (conf->protect && !conf->realm.len) {
         krb5_context kctx;
         char *defrealm = NULL;
 
@@ -500,7 +501,11 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
         return NGX_CONF_ERROR;
     }
 
-    if (conf->protect && (conf->srvcname.len || conf->allow_basic)) {
+    /* An explicit realm makes the configured service name complete. */
+    if (conf->protect
+        && ngx_http_auth_spnego_realm_from_str(conf->srvcname, NULL)) {
+        conf->service_principal = (char *)conf->srvcname.data;
+    } else if (conf->protect && (conf->srvcname.len || conf->allow_basic)) {
         ngx_http_core_srv_conf_t *cscf =
             ((ngx_http_conf_ctx_t *)cf->ctx)
                 ->srv_conf[ngx_http_core_module.ctx_index];
@@ -1993,7 +1998,8 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
     }
     spnego_debug1("Use keytab %s", alcf->keytab_path);
 
-    if (alcf->service_principal) {
+    if (alcf->service_principal
+        && (alcf->srvcname.len || alcf->constrained_delegation)) {
         service.length = ngx_strlen(alcf->service_principal);
         service.value = alcf->service_principal;
 
@@ -2208,6 +2214,7 @@ ngx_http_auth_spnego_same_string(ngx_str_t *a, ngx_str_t *b) {
  * 3. The same credential delegation settings, including the service
  *    credential cache path when constrained delegation is enabled.
  * 4. Basic allowed at b when the saved login was a Basic login.
+ * 5. The same auth_gss_force_realm when the saved login was a Basic login.
  *
  * Different settings get b's normal challenge instead of a check of the
  * bogus basic auth header.
@@ -2218,7 +2225,6 @@ ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *ctx,
     ngx_http_auth_spnego_loc_conf_t *a = ctx->alcf;
 
     if (a->fqun                      != b->fqun
-        || a->force_realm            != b->force_realm
         || a->map_to_local           != b->map_to_local
         || !ngx_http_auth_spnego_same_string(&a->realm, &b->realm)
         || !ngx_http_auth_spnego_same_string(&a->keytab, &b->keytab)
@@ -2233,6 +2239,11 @@ ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *ctx,
         return false;
     }
 
+    /* A Basic login's user name depends on auth_gss_force_realm. */
+    if (ctx->token.len == 0 && a->force_realm != b->force_realm) {
+        return false;
+    }
+
     if (a->constrained_delegation) {
         if (!ngx_http_auth_spnego_same_string(&a->service_ccache,
                                               &b->service_ccache)) {
@@ -2240,13 +2251,28 @@ ngx_http_auth_spnego_same_auth(ngx_http_auth_spnego_ctx_t *ctx,
         }
     }
 
-    if (a->service_principal == b->service_principal) {
+    const char *a_sp = a->service_principal;
+    const char *b_sp = b->service_principal;
+
+    /* Negotiate only pins a service principal when srvcname or
+     * constrained_delegation is set; compare the effective principal
+     * so an unpinned Negotiate login is never reused in a pinned location. */
+    if (ctx->token.len != 0) {
+        if (!a->srvcname.len && !a->constrained_delegation) {
+            a_sp = NULL;
+        }
+        if (!b->srvcname.len && !b->constrained_delegation) {
+            b_sp = NULL;
+        }
+    }
+
+    if (a_sp == b_sp) {
         return true;
     }
-    if (a->service_principal == NULL || b->service_principal == NULL) {
+    if (a_sp == NULL || b_sp == NULL) {
         return false;
     }
-    if (ngx_strcmp(a->service_principal, b->service_principal) != 0) {
+    if (ngx_strcmp(a_sp, b_sp) != 0) {
         return false;
     }
     return true;
