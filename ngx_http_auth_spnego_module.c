@@ -142,7 +142,6 @@ static const char *get_gss_error(ngx_pool_t *p, OM_uint32 error_status, char *pr
     return (char *)(ngx_pstrdup(p, &str));
 }
 
-static ngx_shm_zone_t *shm_zone;
 static ngx_http_output_header_filter_pt ngx_http_next_header_filter;
 
 typedef enum { TYPE_KRB5_CREDS, TYPE_GSS_CRED_ID_T } creds_type;
@@ -179,6 +178,7 @@ typedef struct ngx_http_auth_spnego_loc_conf_s {
     ngx_str_t srvcname;               /* service principal name override */
     char *service_principal;          /* fully-qualified service principal */
     ngx_str_t shm_zone_name;          /* shared memory zone for cross-worker mutex */
+    ngx_shm_zone_t *shm_zone;          /* shared memory zone handle */
     ngx_flag_t fqun;                  /* include @realm in $remote_user */
     ngx_flag_t force_realm;           /* strip/replace principal's realm */
     ngx_flag_t allow_basic;           /* allow Basic auth fallback */
@@ -403,18 +403,18 @@ static ngx_int_t ngx_http_auth_spnego_init_shm_zone(ngx_shm_zone_t *zone,
     return NGX_OK;
 }
 
-static ngx_int_t ngx_http_auth_spnego_create_shm_zone(ngx_conf_t *cf,
-                                                      ngx_str_t *name) {
-    if (shm_zone != NULL)
-        return NGX_OK;
+static ngx_int_t ngx_http_auth_spnego_create_shm_zone(
+    ngx_conf_t *cf, ngx_http_auth_spnego_loc_conf_t *conf) {
+    ngx_shm_zone_t *shm_zone;
 
-    shm_zone =
-        ngx_shared_memory_add(cf, name, 65536, &ngx_http_auth_spnego_module);
+    shm_zone = ngx_shared_memory_add(cf, &conf->shm_zone_name, 65536,
+                                     &ngx_http_auth_spnego_module);
     if (shm_zone == NULL) {
         return NGX_ERROR;
     }
 
     shm_zone->init = ngx_http_auth_spnego_init_shm_zone;
+    conf->shm_zone = shm_zone;
 
     return NGX_OK;
 }
@@ -430,8 +430,7 @@ static char *ngx_http_auth_spnego_merge_loc_conf(ngx_conf_t *cf, void *parent,
                              SHM_ZONE_NAME);
 
     if (conf->protect != 0) {
-        if (ngx_http_auth_spnego_create_shm_zone(cf, &conf->shm_zone_name) !=
-            NGX_OK) {
+        if (ngx_http_auth_spnego_create_shm_zone(cf, conf) != NGX_OK) {
             ngx_conf_log_error(
                 NGX_LOG_INFO, cf, 0,
                 "auth_spnego: failed to create shared memory zone");
@@ -897,9 +896,28 @@ static ngx_int_t
 ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
 {
     ngx_http_auth_spnego_ctx_t *ctx;
+    ngx_http_auth_spnego_loc_conf_t *alcf;
     ngx_str_t value;
+    ngx_uint_t redirected;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_auth_spnego_module);
+    redirected = (ctx != NULL && ctx->redirected);
+
+    /*
+     * When a request is redirected to a location with auth_gss off, the
+     * saved login is lost. Look it up here so the Negotiate reply is still
+     * sent.
+     */
+    if (ctx == NULL                /* No context yet?             */
+        && r == r->main            /* Is this the main request?   */
+        && r->internal             /* Was the request redirected? */
+        && !r->filter_finalize) {  /* Did every filter succeed?   */
+        alcf = ngx_http_get_module_loc_conf(r, ngx_http_auth_spnego_module);
+        if (alcf->protect == 0) {
+            ctx = ngx_http_auth_spnego_get_ctx(r);
+            redirected = (ctx != NULL);
+        }
+    }
 
     if (ctx == NULL || ctx->ret != NGX_OK || ctx->token_out_b64.len == 0) {
         return ngx_http_next_header_filter(r);
@@ -907,7 +925,7 @@ ngx_http_auth_spnego_header_filter(ngx_http_request_t *r)
 
     /* After a redirect, 401 and 403 describe the destination's challenge or
      * refusal, so they do not carry the saved login's reply token. */
-    if (ctx->redirected) {
+    if (redirected) {
         if (r->headers_out.status    == NGX_HTTP_UNAUTHORIZED
             || r->headers_out.status == NGX_HTTP_FORBIDDEN) {
             return ngx_http_next_header_filter(r);
@@ -1255,8 +1273,6 @@ ngx_http_auth_spnego_store_delegated_creds(ngx_http_request_t *r,
     var_value.data = (u_char *)ccname;
     var_value.len = ngx_strlen(ccname);
 
-    ngx_http_auth_spnego_set_variable(r, &var_name, &var_value);
-
     ngx_pool_cleanup_t *cln = ngx_pool_cleanup_add(r->pool, 0);
     if (cln == NULL) {
         kerr = ENOMEM;
@@ -1266,6 +1282,8 @@ ngx_http_auth_spnego_store_delegated_creds(ngx_http_request_t *r,
     cln->handler = ngx_http_auth_spnego_krb5_destroy_ccache;
     cln->data = ccname;
     ccname_owned_by_cleanup = true;
+
+    ngx_http_auth_spnego_set_variable(r, &var_name, &var_value);
 done:
     if (principal)
         krb5_free_principal(kcontext, principal);
@@ -1711,7 +1729,7 @@ done:
 
 
 static ngx_int_t ngx_http_auth_spnego_obtain_server_credentials(
-    ngx_http_request_t *r, const char *service_name,
+    ngx_http_request_t *r, ngx_shm_zone_t *shm_zone, const char *service_name,
     const char *keytab_prefix_path, const char *service_ccache_prefix_path) {
     krb5_context kcontext = NULL;
     krb5_keytab keytab = NULL;
@@ -2032,8 +2050,8 @@ ngx_http_auth_spnego_auth_user_gss(ngx_http_request_t *r,
 
         if (alcf->constrained_delegation) {
             ngx_http_auth_spnego_obtain_server_credentials(
-                r, alcf->service_principal, alcf->keytab_prefix_path,
-                alcf->service_ccache_prefix_path);
+                r, alcf->shm_zone, alcf->service_principal,
+                alcf->keytab_prefix_path, alcf->service_ccache_prefix_path);
         }
 
         /* Obtain credentials */
